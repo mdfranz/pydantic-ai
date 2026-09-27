@@ -21,7 +21,7 @@ from pydantic_ai.native_tools import WebSearchTool
 
 
 def check_search_response(response: ModelResponse) -> None:
-    """Check the public message shape and print the raw Google payload for inspection."""
+    """Check the public message shape and summarize Google's raw tool payload."""
     calls = [
         part for part in response.parts if isinstance(part, NativeToolCallPart) and part.tool_name == WebSearchTool.kind
     ]
@@ -32,15 +32,19 @@ def check_search_response(response: ModelResponse) -> None:
     ]
     details = response.provider_details or {}
     sources = TypeAdapter(list[dict[str, object]]).validate_python(details.get('web_search_sources'), strict=True)
+    response_adapter = TypeAdapter(dict[str, object])
+    raw_responses = [response_adapter.validate_python(part.content, strict=True) for part in returns]
 
     print(f'Explicit web search calls: {len(calls)}; returns: {len(returns)}')
-    print(f'Grounding sources: {sources!r}')
-    print(f'Raw tool response: {[part.content for part in returns]!r}')
+    print(f'Grounding sources: {[(source.get("title"), source.get("uri")) for source in sources]!r}')
+    print('Raw tool response keys:', [list(content) for content in raw_responses])
 
     if not calls or not returns:
         raise RuntimeError('Gemini did not return explicit web search tool parts.')
     if {part.tool_call_id for part in calls} != {part.tool_call_id for part in returns}:
         raise RuntimeError('Web search call and return IDs do not match.')
+    if not all('search_suggestions' in content for content in raw_responses):
+        raise RuntimeError('A web search return does not contain its raw search suggestions.')
     if not sources:
         raise RuntimeError('No structured web search sources were exposed.')
     if not all(isinstance(source.get('uri'), str) and source['uri'] for source in sources):
@@ -68,8 +72,15 @@ async def main() -> None:
     print(f'Follow-up answer: {followup.output[:300]}')
 
     async with agent.run_stream(prompt) as streamed:
+        states = [
+            (bool(response.text), bool((response.provider_details or {}).get('web_search_sources')))
+            async for response in streamed.stream_response(debounce_by=None)
+        ]
         answer = await streamed.get_output()
     print(f'Streamed answer: {answer[:300]}')
+    first_text = next((index for index, (has_text, _) in enumerate(states) if has_text), None)
+    first_sources = next((index for index, (_, has_sources) in enumerate(states) if has_sources), None)
+    print(f'Stream snapshots: {len(states)}; first text: {first_text}; first sources: {first_sources}')
     check_search_response(streamed.response)
 
 
