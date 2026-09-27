@@ -1439,6 +1439,7 @@ class GeminiStreamedResponse(StreamedResponse):
     _code_execution_tool_call_id: str | None = field(default=None, init=False)
     _has_content_filter: bool = field(default=False, init=False)
     _has_tool_invocations: bool = field(default=False, init=False)
+    _has_web_search_response: bool = field(default=False, init=False)
     # Empty file_search returns whose contexts are still to arrive in `grounding_metadata` (see
     # `_fill_empty_file_search_return_content`). Each is reserved in the parts manager keyed by its
     # `tool_call_id`, with its `PartStartEvent` deferred until it's filled — or until the stream ends.
@@ -1491,6 +1492,15 @@ class GeminiStreamedResponse(StreamedResponse):
                     continue
 
                 candidate = chunk.candidates[0]
+
+                chunk_parts = candidate.content.parts if candidate.content else None
+                if chunk_parts and any(
+                    part.tool_response and part.tool_response.tool_type == ToolType.GOOGLE_SEARCH_WEB
+                    for part in chunk_parts
+                ):
+                    self._has_web_search_response = True
+                if self._has_web_search_response and (sources := _web_search_sources(candidate.grounding_metadata)):
+                    self.provider_details = {**(self.provider_details or {}), 'web_search_sources': sources}
 
                 if chunk.response_id:  # pragma: no branch
                     self.provider_response_id = chunk.response_id
@@ -1992,6 +2002,11 @@ def _process_response_from_parts(
 ) -> ModelResponse:
     items: list[ModelResponsePart] = []
 
+    if any(part.tool_response and part.tool_response.tool_type == ToolType.GOOGLE_SEARCH_WEB for part in parts) and (
+        sources := _web_search_sources(grounding_metadata)
+    ):
+        provider_details = {**(provider_details or {}), 'web_search_sources': sources}
+
     if not _has_native_tool_invocations(parts):
         web_search_call, web_search_return = _map_grounding_metadata(grounding_metadata, provider_name)
         if web_search_call and web_search_return:
@@ -2231,6 +2246,12 @@ def _map_grounding_metadata(
         )
     else:
         return None, None
+
+
+def _web_search_sources(grounding_metadata: GroundingMetadata | None) -> list[dict[str, Any]]:
+    if not grounding_metadata or not grounding_metadata.grounding_chunks:
+        return []
+    return [chunk.web.model_dump(mode='json') for chunk in grounding_metadata.grounding_chunks if chunk.web]
 
 
 def _extract_file_search_retrieved_contexts(

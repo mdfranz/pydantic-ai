@@ -1058,6 +1058,125 @@ async def test_google_model_safety_settings(allow_model_requests: None, google_p
     )
 
 
+async def test_google_explicit_web_search_sources_preserve_raw_response(
+    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
+) -> None:
+    """Gemini 3 search sources stay available without changing the tool response echoed on the next turn."""
+    first = GenerateContentResponse.model_validate(
+        {
+            'candidates': [
+                {
+                    'content': {
+                        'role': 'model',
+                        'parts': [
+                            {'toolCall': {'id': 'search-1', 'toolType': 'GOOGLE_SEARCH_WEB'}},
+                            {
+                                'toolResponse': {
+                                    'id': 'search-1',
+                                    'toolType': 'GOOGLE_SEARCH_WEB',
+                                    'response': {'search_suggestions': ['example query']},
+                                }
+                            },
+                            {'text': 'A grounded answer.'},
+                        ],
+                    },
+                    'finishReason': 'STOP',
+                    'groundingMetadata': {
+                        'groundingChunks': [{'web': {'uri': 'https://example.com', 'title': 'Example'}}]
+                    },
+                }
+            ],
+            'modelVersion': 'gemini-3-flash-preview',
+        }
+    )
+    second = GenerateContentResponse.model_validate(
+        {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Follow-up answer.'}]}}]}
+    )
+    model = GoogleModel('gemini-3-flash-preview', provider=google_provider)
+    generate = mocker.patch.object(model.client.aio.models, 'generate_content', side_effect=[first, second])
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    result = await agent.run('Search for an example.')
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['web_search_sources'] == [
+        {'domain': None, 'title': 'Example', 'uri': 'https://example.com'}
+    ]
+    returns = [part for part in result.response.parts if isinstance(part, NativeToolReturnPart)]
+    assert len(returns) == 1
+    assert returns[0].content == {'search_suggestions': ['example query']}
+    assert returns[0].tool_call_id == 'search-1'
+
+    await agent.run('What else?', message_history=result.all_messages())
+    sent_contents = generate.call_args_list[1].kwargs['contents']
+    assert any(
+        part.get('tool_response')
+        == {
+            'id': 'search-1',
+            'tool_type': 'GOOGLE_SEARCH_WEB',
+            'response': {'search_suggestions': ['example query']},
+        }
+        for content in sent_contents
+        for part in content.get('parts', [])
+    )
+
+
+async def test_google_explicit_web_search_sources_arrive_after_streamed_text(
+    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
+) -> None:
+    chunks = [
+        GenerateContentResponse.model_validate(
+            {
+                'candidates': [
+                    {
+                        'content': {
+                            'role': 'model',
+                            'parts': [
+                                {'toolCall': {'id': 'search-1', 'toolType': 'GOOGLE_SEARCH_WEB'}},
+                                {
+                                    'toolResponse': {
+                                        'id': 'search-1',
+                                        'toolType': 'GOOGLE_SEARCH_WEB',
+                                        'response': {'search_suggestions': ['example query']},
+                                    }
+                                },
+                                {'text': 'A grounded answer.'},
+                            ],
+                        }
+                    }
+                ]
+            }
+        ),
+        GenerateContentResponse.model_validate(
+            {
+                'candidates': [
+                    {
+                        'finishReason': 'STOP',
+                        'groundingMetadata': {
+                            'groundingChunks': [{'web': {'uri': 'https://example.com', 'title': 'Example'}}]
+                        },
+                    }
+                ]
+            }
+        ),
+    ]
+
+    async def generate_stream(**_: Any) -> AsyncIterator[GenerateContentResponse]:
+        for chunk in chunks:
+            yield chunk
+
+    model = GoogleModel('gemini-3-flash-preview', provider=google_provider)
+    mocker.patch.object(model.client.aio.models, 'generate_content_stream', return_value=generate_stream())
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    async with agent.run_stream('Search for an example.') as result:
+        assert await result.get_output() == 'A grounded answer.'
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['web_search_sources'] == [
+        {'domain': None, 'title': 'Example', 'uri': 'https://example.com'}
+    ]
+    assert len([part for part in result.response.parts if isinstance(part, NativeToolReturnPart)]) == 1
+
+
 async def test_google_model_web_search_tool(allow_model_requests: None, google_provider: GoogleProvider):
     m = GoogleModel('gemini-2.5-pro', provider=google_provider)
     agent = Agent(m, instructions='You are a helpful chatbot.', capabilities=[NativeTool(WebSearchTool())])

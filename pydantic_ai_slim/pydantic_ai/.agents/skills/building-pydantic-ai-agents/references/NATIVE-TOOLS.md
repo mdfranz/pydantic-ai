@@ -22,6 +22,11 @@ For OpenAI web search, use the Responses API model prefix (`openai-responses:`),
 Set `external_web_access=False` on `WebSearch` or `WebSearchTool` to restrict OpenAI Responses web search to cached
 or indexed content.
 
+With explicit Gemini 3 web search responses, read source dictionaries from
+`result.response.provider_details['web_search_sources']` when that key is present. Keep
+`NativeToolReturnPart.content` unchanged when replaying history; it holds Google's original
+tool response. Earlier Gemini models expose web sources in the non-streamed tool return content.
+
 ## Native Tool Defaults
 
 Reach for these when the provider supports them:
