@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import dataclass
 from typing import Literal
 
+from google.genai import Client
+from google.genai.types import GenerateContentConfig, GoogleSearch, Tool
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent
@@ -21,6 +24,63 @@ from pydantic_ai.messages import ModelResponse, NativeToolCallPart, NativeToolRe
 from pydantic_ai.native_tools import WebSearchTool
 
 SearchShape = Literal['explicit', 'legacy', 'none']
+
+
+@dataclass
+class RawStreamEvidence:
+    """Grounding metadata observed in the Gemini SDK stream."""
+
+    chunk_count: int
+    first_text_chunk: int | None
+    first_grounding_chunk: int | None
+    query_count: int
+    source_count: int
+
+
+async def inspect_raw_stream(model: str, prompt: str) -> RawStreamEvidence:
+    """Call Gemini directly so late grounding metadata can be compared with Pydantic AI's stream."""
+    api_key = os.getenv('GOOGLE_API_KEY') or os.getenv('GEMINI_API_KEY')
+    assert api_key is not None
+    client = Client(api_key=api_key)
+    # `google-genai`'s `ContentUnionDict` annotation includes an unknown type.
+    stream = await client.aio.models.generate_content_stream(  # pyright: ignore[reportUnknownMemberType]
+        model=model,
+        contents=prompt,
+        config=GenerateContentConfig(
+            tools=[Tool(google_search=GoogleSearch())],
+            system_instruction='Use Google Search before answering. Give a short answer with a source URL.',
+        ),
+    )
+    first_text_chunk = None
+    first_grounding_chunk = None
+    query_count = 0
+    source_count = 0
+    chunk_count = 0
+    async for chunk in stream:
+        candidate = chunk.candidates[0] if chunk.candidates else None
+        if candidate is None:
+            continue
+        if (
+            first_text_chunk is None
+            and candidate.content
+            and candidate.content.parts
+            and any(part.text for part in candidate.content.parts)
+        ):
+            first_text_chunk = chunk_count
+        if metadata := candidate.grounding_metadata:
+            if metadata.web_search_queries or metadata.grounding_chunks:
+                if first_grounding_chunk is None:
+                    first_grounding_chunk = chunk_count
+                query_count = max(query_count, len(metadata.web_search_queries or []))
+                source_count = max(source_count, len(metadata.grounding_chunks or []))
+        chunk_count += 1
+    return RawStreamEvidence(
+        chunk_count=chunk_count,
+        first_text_chunk=first_text_chunk,
+        first_grounding_chunk=first_grounding_chunk,
+        query_count=query_count,
+        source_count=source_count,
+    )
 
 
 def inspect_search_response(response: ModelResponse) -> SearchShape:
@@ -101,6 +161,16 @@ async def main() -> None:
     stream_shape = inspect_search_response(streamed.response)
     if stream_shape != expected_stream:
         raise RuntimeError(f'Expected {expected_stream} streamed search response, got {stream_shape}.')
+
+    raw_stream = await inspect_raw_stream(model, prompt)
+    print(
+        'Raw Gemini stream:',
+        f'chunks={raw_stream.chunk_count}; first text={raw_stream.first_text_chunk}; '
+        f'first grounding={raw_stream.first_grounding_chunk}; queries={raw_stream.query_count}; '
+        f'sources={raw_stream.source_count}',
+    )
+    if expected_stream == 'none' and raw_stream.source_count:
+        print('DEMONSTRATED: Gemini sent late grounding metadata that Pydantic AI did not expose in the stream.')
 
 
 if __name__ == '__main__':
